@@ -139,47 +139,61 @@ jobs:
             echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build universal APK
+      - name: Build arm64-v8a, armeabi-v7a, and universal APKs
         run: |
           set -euo pipefail
           cd workspace/Video
+          # Keep the release versionCode/versionName for split APKs when using -Poneapk
+          python3 -c '
+          p = "build.gradle"
+          t = open(p, "r", encoding="utf-8").read()
+          t = t.replace("if (! project.hasProperty(\"universal\"))", "if (! project.hasProperty(\"universal\") && ! project.hasProperty(\"oneapk\"))")
+          open(p, "w", encoding="utf-8").write(t)
+          '
           chmod +x gradlew
-          ./gradlew -Puniversal "${{ steps.sign.outputs.build_task }}"
+          ./gradlew -Poneapk "${{ steps.sign.outputs.build_task }}"
 
-      - name: Package & verify APK
+      - name: Package & verify APKs
         id: pkg
         run: |
           set -euo pipefail
           TAG="${{ steps.meta.outputs.tag }}"
           VER="${TAG#v}"
-          APK_SRC=$(find workspace/Video/build/outputs/apk/noamazon -name "*.apk" | head -n1)
-          if [ -z "$APK_SRC" ]; then
-            echo "::error::No APK found after Gradle build"
-            exit 1
-          fi
-          APK_OUT="nova-${VER}-responsive-posters.apk"
-          cp "$APK_SRC" "$APK_OUT"
-          echo "apk_name=$APK_OUT" >> "$GITHUB_OUTPUT"
+          mkdir -p release_apks
+
+          for ABI in arm64-v8a armeabi-v7a universal; do
+            APK_SRC=$(find workspace/Video/build/outputs/apk/noamazon -name "*-${ABI}-*.apk" | head -n1)
+            if [ -z "$APK_SRC" ]; then
+              echo "::error::Missing ${ABI} APK after Gradle build"
+              exit 1
+            fi
+            cp "$APK_SRC" "release_apks/nova-${VER}-${ABI}-responsive-posters.apk"
+          done
 
           python3 -c '
-          import sys, zipfile
-          apk = sys.argv[1]
-          with zipfile.ZipFile(apk) as z:
-              names = z.namelist()
-              dex_found = any(b"PosterRatioFrameLayout" in z.read(n) for n in names if n.endswith(".dex"))
-              abis = ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"]
-              counts = {a: sum(1 for n in names if n.startswith(f"lib/{a}/")) for a in abis}
-          print("PosterRatioFrameLayout in DEX:", dex_found)
-          print("Native lib counts:", counts)
-          if not dex_found or any(c == 0 for c in counts.values()):
-              sys.exit(1)
-          ' "$APK_OUT"
+          import glob, sys, zipfile
+          for apk in sorted(glob.glob("release_apks/*.apk")):
+              with zipfile.ZipFile(apk) as z:
+                  names = z.namelist()
+                  dex_found = any(b"PosterRatioFrameLayout" in z.read(n) for n in names if n.endswith(".dex"))
+                  abis = ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"]
+                  counts = {a: sum(1 for n in names if n.startswith(f"lib/{a}/")) for a in abis}
+              print(apk, "PosterRatioFrameLayout:", dex_found, "libs:", counts)
+              if not dex_found:
+                  sys.exit(1)
+              if "-arm64-v8a-" in apk and counts["arm64-v8a"] == 0:
+                  sys.exit(1)
+              if "-armeabi-v7a-" in apk and counts["armeabi-v7a"] == 0:
+                  sys.exit(1)
+              if "-universal-" in apk and any(c == 0 for c in counts.values()):
+                  sys.exit(1)
+          '
 
-      - name: Upload APK artifact
+      - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.pkg.outputs.apk_name }}
-          path: ${{ steps.pkg.outputs.apk_name }}
+          name: nova-${{ steps.meta.outputs.tag }}-responsive-posters
+          path: release_apks/*.apk
           retention-days: 30
 
       - name: Publish GitHub Release
@@ -191,4 +205,9 @@ jobs:
           body: |
             Automated build of Nova Video Player **${{ steps.meta.outputs.tag }}** with the `responsive-posters` patch (`c36fb828`) applied cleanly.
             Signed release build: `${{ steps.sign.outputs.signed }}`
-          files: ${{ steps.pkg.outputs.apk_name }}
+
+            Included APKs:
+            - `arm64-v8a` (64-bit phones/TVs, smaller download)
+            - `armeabi-v7a` (32-bit devices)
+            - `universal` (all architectures)
+          files: release_apks/*.apk
