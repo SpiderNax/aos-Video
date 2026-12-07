@@ -463,6 +463,7 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
     };
     private TVCardView mSubtitleTVCardView;
     private TVCardView mAudioTracksTVCardView;
+    private TVCardDialog mAudioSpeedCard;
     private TVCardView mPlayModeTVCardView;
     private TVMenu mAudioTracksTVMenu;
     private TVMenu mPlayModeTVMenu;
@@ -614,12 +615,12 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
         }
     }
 
-    private boolean isPassthroughAudioDelayLimited() {
-        return mPlayer == null || mPlayer.isPositiveAudioDelayLimited();
+    private int getMaxPositiveAudioDelay() {
+        return mPlayer == null ? 0 : mPlayer.getMaxPositiveAudioDelay();
     }
 
-    private int clampAudioDelayForPassthrough(int delay) {
-        return delay > 0 && isPassthroughAudioDelayLimited() ? 0 : delay;
+    private int clampAudioDelay(int delay) {
+        return Math.min(delay, getMaxPositiveAudioDelay());
     }
 
     private void setSpatializationPreferenceEnabled(boolean enabled) {
@@ -1062,7 +1063,8 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
                 audioSpeedBackend = 2;
             }
             LibAvos.setAudioSpeedBackend(audioSpeedBackend);
-            LibAvos.setAudioSpeed(audioSpeed); // set audio speed playback (does nothing if audio speed not enabled)
+            if (mPlayer == null || !mPlayer.hasFilmSpeedAdjustment())
+                LibAvos.setAudioSpeed(audioSpeed); // A retained film may already be running at its adjusted speed.
             LibAvos.setDynamicAudioDelay(mPreferences.getBoolean(VideoPreferencesCommon.KEY_ENABLE_DYNAMIC_AUDIO_DELAY, true)); // AVOS applies it only when the active sink path can use dynamic delay.
             LibAvos.parserSyncMode(Integer.parseInt(mPreferences.getString(KEY_PARSER_SYNC_MODE,"0"))); // set lavc parser sync mode (0: PTS, 1 samples)
             applyDownmixPreferenceToAvos();
@@ -1153,9 +1155,9 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
         PlayerService.sPlayerService.setPlayer();
         if(mPermissionChecker.hasExternalPermission(this)) {
             if (log.isDebugEnabled()) log.debug("postOnPlayerServiceBind: hasExternalPermission");
+            PlayerService.sPlayerService.setIndexHelper(mIndexHelper);
             PlayerService.sPlayerService.onStart(intent);
             mUserPausedVideo = !PlayerService.sPlayerService.isPlayOnResume();
-            PlayerService.sPlayerService.setIndexHelper(mIndexHelper);
             start();
         }
 
@@ -1199,7 +1201,7 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
             mPermissionChecker.checkAndRequestPermission(this);
             if (!isFinishing() && !isDestroyed()) {
                 if (mHasAskedFloatingPermission && Settings.canDrawOverlays(this)) { //permission has been granted
-                    startService(new Intent(this, FloatingPlayerService.class));
+                    ContextCompat.startForegroundService(this, new Intent(this, FloatingPlayerService.class));
                 }
                 mHasAskedFloatingPermission = false;
                 TorrentObserverService.resumed(PlayerActivity.this);
@@ -1903,7 +1905,7 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
                 .inflate(R.layout.audio_delay_tv_picker, null);
 
         tvPicker.setStep(10);
-        tvPicker.setDelayRange(mPlayer.getDuration(), isPassthroughAudioDelayLimited());
+        tvPicker.setDelayRange(mPlayer.getDuration(), getMaxPositiveAudioDelay());
         tvPicker.setHourFormat(true);
         tvmenu.addTVMenuItem(tvPicker);
         final TVMenuItem saveSettingCB = tvmenu.createAndAddTVSwitchableMenuItem(getString(R.string.keep_setting), mPreferences.getInt(getString(R.string.save_delay_setting_pref_key), 0) != 0);
@@ -1913,7 +1915,7 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
                 saveSettingCB.toggle();
                 if (log.isDebugEnabled()) log.debug("createTVAudioDelayDialog:onClick saveSettingCB.isChecked()={}", saveSettingCB.isChecked());
                 if (saveSettingCB.isChecked()) {
-                    int delay = clampAudioDelayForPassthrough(PlayerService.sPlayerService.getAudioDelay());
+                    int delay = clampAudioDelay(PlayerService.sPlayerService.getAudioDelay());
                     if (log.isDebugEnabled()) log.debug("createTVAudioDelayDialog: keep setting toggled ON, save current audio delay={} in prefs", delay);
                     mPreferences.edit().putInt(getString(R.string.save_delay_setting_pref_key), delay).apply();
                 } else {
@@ -1929,7 +1931,7 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
         //        └── TVMenu
         //            ├── AudioDelayTVPicker
         //            └── TVMenuItem (saveSettingCB)
-        tvPicker.init(clampAudioDelayForPassthrough(PlayerService.sPlayerService.getAudioDelay()), new AudioDelayPickerAbstract.OnAudioDelayChangedListener() {
+        tvPicker.init(clampAudioDelay(PlayerService.sPlayerService.getAudioDelay()), new AudioDelayPickerAbstract.OnAudioDelayChangedListener() {
             @Override
             public void onAudioDelayChanged(AudioDelayPickerAbstract view, int delay) {
                 if (log.isDebugEnabled()) log.debug("createTVAudioDelayDialog:onAudioDelayChanged delay={}", delay);
@@ -1953,6 +1955,12 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
         tvPicker.requestFocus();
     }
 
+    private String audioSpeedTitle() {
+        String title = getString(R.string.player_pref_audio_speed_title);
+        return mPlayer != null && mPlayer.isFilmSpeedAdapted()
+                ? getString(R.string.audio_speed_adapted_50hz, title) : title;
+    }
+
     @SuppressLint("InflateParams")
     private void createTVAudioSpeedDialog() {
         View dialogContainer = (View)LayoutInflater.from(mContext).inflate(R.layout.card_dialog_layout, null);
@@ -1960,7 +1968,8 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
         FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) dialogView.getLayoutParams();
         params.gravity = Gravity.CENTER_HORIZONTAL;
         dialogView.setLayoutParams(params);
-        ((TVCardDialog) dialogView).setText((String) getText(R.string.player_pref_audio_speed_title));
+        mAudioSpeedCard = (TVCardDialog) dialogView;
+        mAudioSpeedCard.setText(audioSpeedTitle());
 
         mPlayerController.getTVMenuAdapter().setDiscrete(true);
         final TVMenu tvmenu = mPlayerController.getTVMenuAdapter().createTVMenu();
@@ -1999,6 +2008,7 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
         ((TVCardDialog)dialogView).setOnDialogResultListener(new TVCardDialog.OnDialogResultListener() {
             @Override
             public void onResult(int code) {
+                mAudioSpeedCard = null;
                 if (log.isDebugEnabled()) log.debug("createTVAudioSpeedDialog:onResult CALLED with code={}", code);
                 mPlayerController.getTVMenuAdapter().setDiscrete(false);
                 if(saveSettingCB.isChecked()){
@@ -2963,7 +2973,7 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
                         floatingIntent.putExtra(ExternalResumeIntent.FLOATING_POSITION, currentPos);
                         floatingIntent.putExtra("floating_player_size", mPlayerController.floatingPlayerSize);            //FLOATING PLAYER SIZE
                     }
-                    startService(floatingIntent);
+                    ContextCompat.startForegroundService(this, floatingIntent);
                 }
                 //finish();
                 return true;
@@ -3426,7 +3436,7 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
                 AudioDelayPickerDialog audioPickerDialog = new AudioDelayPickerDialog(this, this, delay);
                 mDialog = audioPickerDialog;
                 audioPickerDialog.setStep(20);
-                audioPickerDialog.setOutputDelay(mPlayer.getDuration(), isPassthroughAudioDelayLimited(), delay);
+                audioPickerDialog.setOutputDelay(mPlayer.getDuration(), getMaxPositiveAudioDelay(), delay);
                 mPlayerController.hide();
                 break;
             case DIALOG_AUDIO_SPEED:
@@ -3435,6 +3445,7 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
                 else
                     mDialog = new AudioSpeedPickerDialog(this, this, mPreferences.getFloat(getString(R.string.save_audio_speed_setting_pref_key), 1.0f));
                 AudioSpeedPickerDialog audioSpeedPickerDialog = (AudioSpeedPickerDialog) mDialog;
+                audioSpeedPickerDialog.setTitle(audioSpeedTitle());
                 if(PlayerService.sPlayerService!=null)
                     audioSpeedPickerDialog.updateSpeed(PlayerService.sPlayerService.getAudioSpeed());
                 else
@@ -4198,7 +4209,7 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
     public void changeAudioDelayBy(int delta) {
         if (PlayerService.sPlayerService == null) return;
         int current = PlayerService.sPlayerService.getAudioDelay();
-        int delay = clampAudioDelayForPassthrough(current + delta);
+        int delay = clampAudioDelay(current + delta);
         if (delay != current) onAudioDelayChange(null, delay);
         mPlayerController.updateToast(getString(R.string.player_audio_delay_toast, PlayerService.sPlayerService.getAudioDelay()));
     }
@@ -4711,6 +4722,8 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
         }
 
         public void onOSDUpdate() {
+            if (mAudioSpeedCard != null) mAudioSpeedCard.setText(audioSpeedTitle());
+            if (mDialog instanceof AudioSpeedPickerDialog) mDialog.setTitle(audioSpeedTitle());
             if (mPlayerController != null)
                 mPlayerController.setEnabled(true);
         }
@@ -4729,14 +4742,14 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
         public void onAudioDelayLimitChanged() {
             if (mPlayer == null || PlayerService.sPlayerService == null) return;
             int duration = mPlayer.getDuration();
-            boolean limited = isPassthroughAudioDelayLimited();
+            int maxDelay = getMaxPositiveAudioDelay();
             int delay = PlayerService.sPlayerService.getAudioDelay();
             if (mDialog instanceof AudioDelayPickerDialog && mDialog.isShowing()) {
-                ((AudioDelayPickerDialog) mDialog).setOutputDelay(duration, limited, delay);
+                ((AudioDelayPickerDialog) mDialog).setOutputDelay(duration, maxDelay, delay);
             }
             View picker = findViewById(R.id.audioDelayPicker);
             if (picker instanceof AudioDelayTVPicker) {
-                ((AudioDelayTVPicker) picker).setOutputDelay(duration, limited, delay);
+                ((AudioDelayTVPicker) picker).setOutputDelay(duration, maxDelay, delay);
             }
         }
 

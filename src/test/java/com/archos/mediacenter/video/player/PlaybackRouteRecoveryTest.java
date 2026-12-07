@@ -42,6 +42,9 @@ import com.archos.mediacenter.video.CustomApplication;
 import com.archos.mediacenter.video.R;
 import com.archos.mediacenter.video.player.tvmenu.AudioDelayTVPicker;
 import com.archos.medialib.IMediaPlayer;
+import com.archos.medialib.MediaMetadata;
+import com.archos.mediacenter.video.utils.VideoMetadata;
+import com.archos.mediacenter.video.utils.VideoPreferencesCommon;
 
 import org.junit.After;
 import org.junit.Before;
@@ -131,6 +134,136 @@ public class PlaybackRouteRecoveryTest {
     }
 
     @Test
+    public void filmSpeedRecognizesOnlyFilmRatesOn50Hz() {
+        assertEquals(25025f / 24000, Player.filmSpeedFactor(24000, 1001, 50f), 1e-7f);
+        assertEquals(25f / 24, Player.filmSpeedFactor(24, 1, 50f), 1e-7f);
+        assertEquals(1f, Player.filmSpeedFactor(25, 1, 50f), 0);
+        assertEquals(1f, Player.filmSpeedFactor(24000, 1001, 59.94f), 0);
+        assertEquals(1f, Player.filmSpeedFactor(24, 1, 24f), 0);
+        assertEquals(1f, Player.filmSpeedFactor(24, 0, 50f), 0);
+    }
+
+    @Test
+    public void filmSpeedModeRequestsSameResolution50HzAndFallsBackToOrdinaryMatching() throws Exception {
+        var mode = Display.Mode.class.getDeclaredConstructor(int.class, int.class, int.class, float.class);
+        Display.Mode current = mode.newInstance(1, 3840, 2160, 60f);
+        Display.Mode film = mode.newInstance(2, 3840, 2160, 24f);
+        Display.Mode lowerResolution = mode.newInstance(3, 1920, 1080, 50f);
+        Display.Mode fifty = mode.newInstance(4, 3840, 2160, 50f);
+        Display.Mode[] supported = {current, film, lowerResolution, fifty};
+        assertEquals(4, Player.preferredFilmModeId(24, 1, current, supported, 2));
+        assertEquals(4, Player.preferredFilmModeId(24000, 1001, fifty, supported, 2));
+        assertEquals(2, Player.preferredFilmModeId(24, 1, current, new Display.Mode[]{film, lowerResolution}, 2));
+        assertEquals(1, Player.preferredFilmModeId(30, 1, current, supported, 1));
+    }
+
+    @Test
+    public void selectRefreshModeIdMaximizesGlitchesIndependentlyOfModeOrder() throws Exception {
+        var mode = Display.Mode.class.getDeclaredConstructor(int.class, int.class, int.class, float.class);
+        Display.Mode current = mode.newInstance(1, 3840, 2160, 60f);
+        Display.Mode hz120 = mode.newInstance(2, 3840, 2160, 120f);
+        Display.Mode hz90 = mode.newInstance(3, 3840, 2160, 90f);
+        Display.Mode hz240 = mode.newInstance(4, 3840, 2160, 240f);
+        Display.Mode hz100 = mode.newInstance(5, 3840, 2160, 100f);
+
+        // Descending order [120, 60] for 25fps: 60Hz (g=10010) must beat 120Hz (g=5005)
+        assertEquals(1, Player.selectRefreshModeId(25f, current, new Display.Mode[]{hz120, current}));
+        // Descending order [100, 60] for 24fps: 60Hz (g=12012) must beat 100Hz (g=4004)
+        assertEquals(1, Player.selectRefreshModeId(24f, current, new Display.Mode[]{hz100, current}));
+        // Tie-breaking for 25fps (60/90/240 all g=10010): highest refresh rate (240Hz) wins in any order
+        assertEquals(4, Player.selectRefreshModeId(25f, current, new Display.Mode[]{current, hz90, hz240}));
+        assertEquals(4, Player.selectRefreshModeId(25f, current, new Display.Mode[]{hz240, hz90, current}));
+    }
+
+    @Test
+    public void selectRefreshModeIdHandlesSymmetricToleranceAndSubFpsFallback() throws Exception {
+        var mode = Display.Mode.class.getDeclaredConstructor(int.class, int.class, int.class, float.class);
+        Display.Mode current = mode.newInstance(1, 3840, 2160, 60f);
+        Display.Mode hz47951 = mode.newInstance(2, 3840, 2160, 47999f / 1001f); // 1 below 2x 24000/1001
+        Display.Mode hz23975 = mode.newInstance(3, 3840, 2160, 23999f / 1001f); // 1 below 1x 24000/1001
+        Display.Mode hz24 = mode.newInstance(4, 3840, 2160, 24f);
+        Display.Mode hz50 = mode.newInstance(5, 3840, 2160, 50f);
+        Display.Mode hz30 = mode.newInstance(6, 3840, 2160, 30f);
+        Display.Mode hz120OtherRes = mode.newInstance(7, 1920, 1080, 120f);
+
+        float film23976 = 24000f / 1001f;
+        // Symmetric tolerance catches rounding just below 2x and 1x multiples
+        assertEquals(2, Player.selectRefreshModeId(film23976, current, new Display.Mode[]{current, hz23975, hz47951}));
+        assertEquals(3, Player.selectRefreshModeId(film23976, current, new Display.Mode[]{current, hz23975}));
+        // 24.0Hz is 24 units off from 23.976fps (> tolerance 10), so 60Hz (g=11940) beats 24Hz (g=24)
+        assertEquals(1, Player.selectRefreshModeId(film23976, current, new Display.Mode[]{hz24, current}));
+        // Fallback when all same-resolution modes < fps (60fps on {24, 30, 50}Hz): picks highest (50Hz), ignores other res
+        assertEquals(5, Player.selectRefreshModeId(60f, hz24, new Display.Mode[]{hz24, hz30, hz50, hz120OtherRes}));
+    }
+
+    @Test
+    public void filmSpeedFollowsActualModeAndPreservesUserMultiplier() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        set("mContext", context);
+        var prefs = PreferenceManager.getDefaultSharedPreferences(context);
+        prefs.edit().putString("force_audio_passthrough_multiple", "0").apply();
+        set("mFilmSpeedPreferences", prefs);
+        set("mFilmSpeedFactor", 1f);
+        var resume = field("mResumeCtx").getType().getDeclaredConstructor(Player.class);
+        resume.setAccessible(true);
+        set("mResumeCtx", resume.newInstance(player));
+        player.setAvSpeed(1f);
+        var data = mock(MediaMetadata.class);
+        int track = IMediaPlayer.METADATA_KEY_VIDEO_TRACK;
+        when(data.has(anyInt())).thenReturn(true);
+        when(data.getInt(IMediaPlayer.METADATA_KEY_NB_VIDEO_TRACK)).thenReturn(1);
+        when(data.getInt(track + IMediaPlayer.METADATA_KEY_VIDEO_TRACK_FPS_RATE)).thenReturn(24000);
+        when(data.getInt(track + IMediaPlayer.METADATA_KEY_VIDEO_TRACK_FPS_SCALE)).thenReturn(1001);
+        when(data.getBoolean(track + IMediaPlayer.METADATA_KEY_VIDEO_TRACK_CONSTANT_FPS)).thenReturn(true);
+        var metadata = new VideoMetadata();
+        metadata.setData(data);
+        set("mVideoMetadata", metadata);
+        Display display = observeDisplay();
+        changeMode(display, 2, 50f);
+        var listener = mock(Player.Listener.class);
+        set("mPlayerListener", listener);
+        int output = IMediaPlayer.MEDIA_INFO_AUDIO_OUTPUT_COMPRESSED;
+        player.onInfo(media, output, 0); // Default off, even on a 50 Hz display.
+        verify(media, only()).setAvSpeed(1f);
+        when(data.getBoolean(track + IMediaPlayer.METADATA_KEY_VIDEO_TRACK_CONSTANT_FPS)).thenReturn(false);
+        metadata.setData(data);
+        prefs.edit().putString(VideoPreferencesCommon.KEY_ACTIVATE_REFRESHRATE_SWITCH,
+                VideoPreferencesCommon.REFRESH_RATE_FILM_50HZ).apply();
+        player.observePlaybackDisplay(); // Unknown/variable frame rate.
+        verify(media, only()).setAvSpeed(1f);
+        when(data.getBoolean(track + IMediaPlayer.METADATA_KEY_VIDEO_TRACK_CONSTANT_FPS)).thenReturn(true);
+        metadata.setData(data);
+        player.observePlaybackDisplay();
+        float factor = 25025f / 24000;
+        verify(media).setAvSpeed(factor);
+        assertFalse(player.isFilmSpeedAdapted());
+        player.onInfo(media, IMediaPlayer.MEDIA_INFO_AUDIO_SPEED_APPLIED, 1043);
+        assertTrue(player.isFilmSpeedAdapted());
+        player.setAvSpeed(1.25f);
+        verify(media).setAvSpeed(1.25f * factor);
+        player.onInfo(media, IMediaPlayer.MEDIA_INFO_AUDIO_SPEED_APPLIED, 1303);
+        verify(listener, never()).onAudioSpeedApplied(anyFloat());
+
+        changeMode(display, 3, 24f);
+        player.observePlaybackDisplay();
+        verify(media).setAvSpeed(1.25f);
+        assertFalse(player.isFilmSpeedAdapted());
+        player.onInfo(media, IMediaPlayer.MEDIA_INFO_AUDIO_SPEED_APPLIED, 1250);
+        verify(listener).onAudioSpeedApplied(1.25f);
+
+        player.onInfo(media, output, 2000); // AC3 recoding
+        changeMode(display, 2, 50f);
+        player.observePlaybackDisplay();
+        player.onInfo(media, output, 1); // direct passthrough
+        verify(media, times(1)).setAvSpeed(1.25f * factor);
+        player.onInfo(media, output, 0);
+        verify(media, times(2)).setAvSpeed(1.25f * factor);
+        prefs.edit().putString(VideoPreferencesCommon.KEY_ACTIVATE_REFRESHRATE_SWITCH, "1").apply();
+        player.observePlaybackDisplay();
+        verify(media, times(2)).setAvSpeed(1.25f);
+    }
+
+    @Test
     public void positiveAudioDelayFollowsOpenedSinkWithPassthroughConfigured() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         set("mContext", context);
@@ -145,18 +278,28 @@ public class PlaybackRouteRecoveryTest {
 
         int output = IMediaPlayer.MEDIA_INFO_AUDIO_OUTPUT_COMPRESSED;
         player.onInfo(media, output, 0);
-        assertFalse(player.isPositiveAudioDelayLimited());
+        assertEquals(Integer.MAX_VALUE, player.getMaxPositiveAudioDelay());
         verify(media).setAvDelay(-100);
         player.onInfo(media, output, 0); // repeated sink start preserves the applied hold
         verify(media, times(1)).setAvDelay(-100);
 
         player.onInfo(media, output, 1);
-        assertTrue(player.isPositiveAudioDelayLimited());
+        assertEquals(0, player.getMaxPositiveAudioDelay());
         verify(media, times(2)).setAvDelay(0);
         player.onInfo(mock(IMediaPlayer.class), output, 0);
-        assertTrue(player.isPositiveAudioDelayLimited());
+        assertEquals(0, player.getMaxPositiveAudioDelay());
         player.onInfo(media, output, 0);
         verify(media, times(2)).setAvDelay(-100);
+
+        player.setAvDelay(-2500);
+        player.onInfo(media, output, 2000);
+        assertEquals(2000, player.getMaxPositiveAudioDelay());
+        verify(media).setAvDelay(-2000);
+        player.setAvDelay(200);
+        verify(media).setAvDelay(200); // delaying video still works
+        player.setAvDelay(-2500);
+        player.onInfo(media, output, 0);
+        verify(media, times(2)).setAvDelay(-2500);
     }
 
     @Test
@@ -170,20 +313,24 @@ public class PlaybackRouteRecoveryTest {
         var callback = mock(AudioDelayPickerDialogInterface.OnAudioDelayChangeListener.class);
         var dialog = new AudioDelayPickerDialog(activity, callback, 100);
         dialog.setStep(20);
-        dialog.setOutputDelay(-1, true, 0);
+        dialog.setOutputDelay(-1, 0, 0);
         dialog.show();
         shadowOf(Looper.getMainLooper()).idle();
         CheckBox remember = dialog.findViewById(R.id.save_setting);
         assertTrue(remember.isChecked());
         View plus = dialog.findViewById(R.id.plus);
         assertFalse(plus.isEnabled());
-        dialog.setOutputDelay(-1, false, 100);
+        dialog.setOutputDelay(-1, Integer.MAX_VALUE, 100);
         assertTrue(plus.isEnabled());
         plus.performClick();
         // Change output before the debounced edit reaches the player.
-        dialog.setOutputDelay(-1, true, 0);
+        dialog.setOutputDelay(-1, 0, 0);
         verify(callback).onAudioDelayChange(any(), eq(120));
         assertFalse(plus.isEnabled());
+        dialog.setOutputDelay(-1, 2000, 2100);
+        assertFalse(plus.isEnabled());
+        dialog.setOutputDelay(-1, 2000, 1980);
+        assertTrue(plus.isEnabled());
         dialog.dismiss();
         assertEquals(120, prefs.getInt(key, 0));
         verifyNoMoreInteractions(callback);
@@ -197,19 +344,23 @@ public class PlaybackRouteRecoveryTest {
         var callback = mock(AudioDelayPickerAbstract.OnAudioDelayChangedListener.class);
         picker.setStep(10);
         picker.init(0, callback);
-        picker.setOutputDelay(60000, true, 0);
+        picker.setOutputDelay(60000, 0, 0);
         View right = picker.findViewById(R.id.image_next);
         KeyEvent press = new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT);
         picker.onKeyDown(press.getKeyCode(), press);
         assertEquals(0, picker.getDelay());
         assertEquals(View.INVISIBLE, right.getVisibility());
-        picker.setOutputDelay(60000, false, 0);
+        picker.setOutputDelay(60000, Integer.MAX_VALUE, 0);
         assertEquals(View.VISIBLE, right.getVisibility());
         picker.onKeyDown(press.getKeyCode(), press);
         assertEquals(10, picker.getDelay());
-        picker.setOutputDelay(60000, true, 0);
+        picker.setOutputDelay(60000, 0, 0);
         verify(callback).onAudioDelayChanged(picker, 10);
         assertEquals(0, picker.getDelay());
+        assertEquals(View.INVISIBLE, right.getVisibility());
+        picker.setOutputDelay(60000, 2000, 1990);
+        picker.onKeyDown(press.getKeyCode(), press);
+        assertEquals(2000, picker.getDelay());
         assertEquals(View.INVISIBLE, right.getVisibility());
     }
 
@@ -430,6 +581,55 @@ public class PlaybackRouteRecoveryTest {
         verify(media).pause();
         verify(media, never()).start();
         assertEquals(0L, get("mHdmiSwitchDeadline"));
+    }
+
+    @Test
+    public void queueTransitionKeepsFocusUntilSessionEnds() throws Exception {
+        AudioManager audio = mock(AudioManager.class);
+        android.media.AudioFocusRequest request = mock(android.media.AudioFocusRequest.class);
+        set("mAudioManager", audio);
+        set("mAudioFocusRequest", request);
+        set("mFocusGranted", true);
+        set("mResumeCtx", mock(Player.class.getDeclaredField("mResumeCtx").getType()));
+
+        player.stopPlayback(true);
+        verify(media).release();
+        verifyNoInteractions(audio);
+        assertEquals(true, get("mFocusGranted"));
+
+        player.stopPlayback();
+        verify(audio).abandonAudioFocusRequest(request);
+        assertEquals(false, get("mFocusGranted"));
+    }
+
+    @Test
+    public void transientFocusLossBetweenEpisodesWaitsForGain() throws Exception {
+        set("mUri", null);
+        set("mHasAudio", false);
+        set("mSessionPrepared", false);
+        set("mTargetState", 0);
+        set("mFocusListener", mock(AudioManager.OnAudioFocusChangeListener.class));
+        player.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT);
+
+        set("mHasAudio", true);
+        set("mSessionPrepared", true);
+        player.startAfterPrepare();
+        verify(media, never()).start();
+        player.onAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN);
+        verify(media).start();
+    }
+
+    @Test
+    public void permanentLossBetweenEpisodesRequiresExplicitPlay() throws Exception {
+        set("mUri", null);
+        set("mHasAudio", false);
+        set("mSessionPrepared", false);
+        player.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS);
+        set("mSessionPrepared", true);
+        set("mHasAudio", true);
+        player.startAfterPrepare();
+        verify(media, never()).start();
+        assertTrue(player.isPauseRequested());
     }
 
     @Test

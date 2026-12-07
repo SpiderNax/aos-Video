@@ -18,7 +18,12 @@ import android.annotation.SuppressLint;
 
 import com.archos.mediacenter.utils.introdb.IntroSegments;
 
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.app.Service;
+import android.content.pm.ServiceInfo;
+import androidx.core.app.NotificationCompat;
+import androidx.core.app.ServiceCompat;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
@@ -60,6 +65,7 @@ import android.widget.Toast;
 
 import com.archos.mediacenter.utils.RepeatingImageButton;
 import com.archos.mediacenter.utils.seekbar.ArchosProgressSlider;
+import com.archos.mediacenter.utils.videodb.IndexHelper;
 import com.archos.mediacenter.utils.videodb.VideoDbInfo;
 import com.archos.mediacenter.video.R;
 import com.archos.mediacenter.video.utils.MiscUtils;
@@ -88,6 +94,9 @@ public class FloatingPlayerService extends Service implements PlayerService.Play
     @SuppressLint("StaticFieldLeak")
     public static FloatingPlayerService sFloatingPlayerService;
     private boolean contains;
+    private boolean mSizeWindowOnPrepare;
+    private static final String NOTIFICATION_CHANNEL = "floating_playback";
+    private static final int NOTIFICATION_ID = 5;
     private SurfaceController mSurfaceController;
     private SubtitleManager mSubtitleManager;
     private SubtitleManager.Defaults mSubtitleDefaults;
@@ -190,14 +199,35 @@ public class FloatingPlayerService extends Service implements PlayerService.Play
         ContextCompat.registerReceiver(this, mReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
     }
     @Override
-    public int onStartCommand(Intent intent,int flags, int startID){
-        if(intent != null && !"DISPLAY_FLOATING_PLAYER".equals(intent.getAction())) {
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (!contains) {
+            // Promote while the launching Activity is still visible, before detaching it.
+            String title = getString(R.string.player_window_mode);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationManager manager = getSystemService(NotificationManager.class);
+                manager.createNotificationChannel(new NotificationChannel(NOTIFICATION_CHANNEL,
+                        title, NotificationManager.IMPORTANCE_LOW));
+            }
+            ServiceCompat.startForeground(this, NOTIFICATION_ID,
+                    new NotificationCompat.Builder(this, NOTIFICATION_CHANNEL)
+                            .setSmallIcon(R.drawable.nova_notification)
+                            .setContentTitle(title)
+                            .setOngoing(true)
+                            .setPriority(NotificationCompat.PRIORITY_LOW)
+                            .build(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+            if (intent == null || PlayerService.sPlayerService == null
+                    || PlayerService.sPlayerService.getLastIntent() == null) {
+                stopSelf(startId);
+                return START_NOT_STICKY;
+            }
             mStartIntent = intent;
             addFloatingView();
         }
-        return super.onStartCommand(intent,flags, startID);
+        return START_NOT_STICKY;
     }
     public void onDestroy(){
+        if (contains) removeFloatingView(false);
         super.onDestroy();
         hideSkipPrompt();
         mSkipButtonContainer = null;
@@ -477,11 +507,9 @@ public class FloatingPlayerService extends Service implements PlayerService.Play
                                             width = maxWidth;
 
                                         //Update width.
-                                        mParamsF.width = width;
-                                        mParamsF.height = getHeight(width);
-                                        mSubtitleManager.setScreenSize(mParamsF.width, mParamsF.height);
-                                        mWindowManager.updateViewLayout(v, mParamsF);
-                                        updateSubsSize();
+                                        mSizeWindowOnPrepare = false;
+                                        resizeWindow(width, Math.max(1, Math.round(
+                                                (float) initialHeight * width / initialWidth)));
                                     }
 
                                 }
@@ -504,7 +532,10 @@ public class FloatingPlayerService extends Service implements PlayerService.Play
 
             PlayerService.sPlayerService.setPlayer();
             mSubtitleManager = new SubtitleManager(this, (ViewGroup) mFloatingPlayerRootView.findViewById(R.id.subtitle_root_view), mWindowManager, true);
-            updateSizes(mParamsF);
+            mFloatingPlayerSize = mStartIntent.getIntExtra("floating_player_size", STARTING_WIDTH);
+            if (mFloatingPlayerSize <= 0) mFloatingPlayerSize = STARTING_WIDTH;
+            mSizeWindowOnPrepare = true;
+            resizeWindow(mFloatingPlayerSize, (int) dipToPixels(STARTING_HEIGHT));
 
             // Get the last intent which has all video data, then add the position extra
             Intent intentToUse = PlayerService.sPlayerService.getLastIntent();
@@ -512,8 +543,8 @@ public class FloatingPlayerService extends Service implements PlayerService.Play
                 intentToUse.putExtra(ExternalResumeIntent.FLOATING_POSITION,
                         mStartIntent.getIntExtra(ExternalResumeIntent.FLOATING_POSITION, -1));
                 if (log.isDebugEnabled()) log.debug("addFloatingView: Added floating_player_position to intent");
-                mFloatingPlayerSize = mStartIntent.getIntExtra("floating_player_size", STARTING_WIDTH);
             }
+            PlayerService.sPlayerService.setIndexHelper(new IndexHelper(this, null, 0));
             PlayerService.sPlayerService.onStart(intentToUse);
 
         }
@@ -557,16 +588,11 @@ public class FloatingPlayerService extends Service implements PlayerService.Play
             return (int) dipToPixels(STARTING_HEIGHT);
         return (int) (((float)((float)i/(float)Player.sPlayer.getVideoWidth()) / Player.sPlayer.getVideoAspect())*Player.sPlayer.getVideoHeight());
     }
-    private void updateSizes(WindowManager.LayoutParams paramsF) {
-
-        int width, height;
-
-        width = mFloatingPlayerSize;;
-
-        height = getHeight(width);
-        paramsF.width = width;
-        paramsF.height = height;
-        mWindowManager.updateViewLayout(mFloatingPlayerRootView, paramsF);
+    private void resizeWindow(int width, int height) {
+        mParamsF.width = width;
+        mParamsF.height = height;
+        mWindowManager.updateViewLayout(mFloatingPlayerRootView, mParamsF);
+        mSurfaceController.setScreenSize(width, height);
         mSubtitleManager.setScreenSize(width, height);
 
         updateSubsSize();
@@ -681,7 +707,8 @@ public class FloatingPlayerService extends Service implements PlayerService.Play
 
     @Override
     public void onFrontendDetached() {
-        //PlayerService.sPlayerService.stopStatusbarNotification();
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
+        stopSelf();
         if(contains) {
             mWindowManager.removeViewImmediate(mFloatingPlayerRootView);
             contains = false;
@@ -836,7 +863,10 @@ public class FloatingPlayerService extends Service implements PlayerService.Play
     public void onPrepared() {
         mProgressView.setVisibility(View.GONE);
         updatePlayPauseButton();
-        updateSizes(mParamsF);
+        if (mSizeWindowOnPrepare) {
+            mSizeWindowOnPrepare = false;
+            resizeWindow(mParamsF.width, getHeight(mParamsF.width));
+        }
     }
 
     @Override
