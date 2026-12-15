@@ -1027,6 +1027,10 @@
     <string name="sleep_timer_title">Sleep timer</string>
     <string name="sleep_timer_description">Stop video after: </string>
     <string name="picture_in_picture">Picture in picture</string>
+    <string name="pip_rewind">Rewind 10s</string>
+    <string name="pip_forward">Forward 10s</string>
+    <string name="pip_play">Play</string>
+    <string name="pip_pause">Pause</string>
     <string name="cast" tools:ignore="UnusedResources">Cast</string>
     <string name="cast_audio_background">Sound won\'t work while Nova Video Player is in background</string>
     <string name="help_faq">Help / FAQ</string>

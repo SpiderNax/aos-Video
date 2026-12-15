@@ -19,7 +19,9 @@ import java.util.Locale;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.Dialog;
+import android.app.PendingIntent;
 import android.app.PictureInPictureParams;
+import android.app.RemoteAction;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
@@ -43,6 +45,7 @@ import android.graphics.Insets;
 import android.graphics.Point;
 import android.graphics.Rect;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Icon;
 import android.hardware.display.DisplayManager;
 import android.media.AudioManager;
 import android.net.Uri;
@@ -278,6 +281,14 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
     private static final int MENU_AUDIO_SPEED_ID = 307;
     private static final int MENU_SPATIALIZATION_ID = 308;
     private static final int MENU_ZOOM_ID = 309;
+    private static final int MENU_PIP_MODE = 310;
+
+    private static final String ACTION_PIP_CONTROL = "com.archos.mediacenter.video.player.ACTION_PIP_CONTROL";
+    private static final String EXTRA_PIP_CONTROL_TYPE = "pip_control_type";
+    private static final int PIP_CONTROL_PLAY_PAUSE = 1;
+    private static final int PIP_CONTROL_REWIND = 2;
+    private static final int PIP_CONTROL_FORWARD = 3;
+    private static final int PIP_SEEK_STEP_MS = 10000;
 
     // Notification types (keep in sync with res/values/arrays.xml:pref_notification_mode_entries)
     private static final int NOTIFICATION_MODE_ALL = 0;
@@ -556,6 +567,9 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
                 if(mIsReadytoStart)
                     postOnPlayerServiceBind();
             }
+            else if (ACTION_PIP_CONTROL.equals(action)) {
+                handlePipControlAction(intent.getIntExtra(EXTRA_PIP_CONTROL_TYPE, 0));
+            }
         }
     };
     private boolean mWasInPictureInPicture;
@@ -808,7 +822,10 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
             @Override
             public void onLayoutChange(View v, int left, final int top, int right, final int bottom, int oldLeft, final int oldTop, int oldRight, final int oldBottom) {
                 if (log.isDebugEnabled()) log.debug("CONFIG addOnLayoutChangeListener: left={}, top={}, right={}, bottom={}, oldLeft={}, oldTop={}, oldRight={}, oldBottom={}", left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom);
-                if(oldBottom!=bottom||oldTop!=top) {
+                boolean inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode();
+                boolean sizeChanged = oldBottom != bottom || oldTop != top
+                        || (inPip && (oldRight != right || oldLeft != left));
+                if (sizeChanged) {
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
@@ -817,6 +834,21 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
                             updateSizes();
                         }
                     });
+                }
+            }
+        });
+
+        getWindow().getDecorView().addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View v, int left, int top, int right, int bottom, int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode()) {
+                    int newW = right - left;
+                    int newH = bottom - top;
+                    int oldW = oldRight - oldLeft;
+                    int oldH = oldBottom - oldTop;
+                    if (newW > 0 && newH > 0 && (newW != oldW || newH != oldH)) {
+                        runOnUiThread(() -> updateSizes());
+                    }
                 }
             }
         });
@@ -1008,6 +1040,7 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
         intentFilter.addAction(Intent.ACTION_POWER_DISCONNECTED);
         intentFilter.addAction(PlayerService.PLAYER_SERVICE_STARTED);
         intentFilter.addAction(ACTION_HDMI_PLUGGED);
+        intentFilter.addAction(ACTION_PIP_CONTROL);
         ContextCompat.registerReceiver(this, mReceiver, intentFilter, ContextCompat.RECEIVER_NOT_EXPORTED);
         isTVMode = TVUtils.isTV(mContext);
         mLockRotation = mPreferences.getBoolean(KEY_LOCK_ROTATION, false);
@@ -1168,9 +1201,158 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
     @Override
     public void onPictureInPictureModeChanged(boolean isInPict){
         super.onPictureInPictureModeChanged(isInPict);
-        if(isInPict)
+        if (isInPict) {
             mWasInPictureInPicture = true;
+            if (mPlayerController != null) {
+                mPlayerController.showTVMenu(false);
+                mPlayerController.hide();
+            }
+            stopDialog();
+        }
         adjustSkipButtonForPiP(isInPict);
+        updatePictureInPictureParams();
+        mHandler.post(this::updateSizes);
+    }
+
+    @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+                && canUseNativePiP()
+                && !TVUtils.isTV(this)
+                && !mLaunchFloatingPlayer
+                && !mIsInfoActivityDisplayed
+                && mPlayer != null
+                && mPlayer.isPlaying()) {
+            enterNativePictureInPicture();
+        }
+    }
+
+    private boolean canUseNativePiP() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE);
+    }
+
+    private void handlePipControlAction(int controlType) {
+        if (mPlayer == null) return;
+        switch (controlType) {
+            case PIP_CONTROL_PLAY_PAUSE:
+                if (mPlayer.isPlaying()) {
+                    mPlayer.pause(PlayerController.STATE_NORMAL);
+                } else {
+                    mPlayer.start(PlayerController.STATE_NORMAL);
+                }
+                updatePictureInPictureParams();
+                break;
+            case PIP_CONTROL_REWIND: {
+                int target = Math.max(0, mPlayer.getCurrentPosition() - PIP_SEEK_STEP_MS);
+                mPlayer.seekTo(target);
+                break;
+            }
+            case PIP_CONTROL_FORWARD: {
+                int duration = mPlayer.getDuration();
+                int target = mPlayer.getCurrentPosition() + PIP_SEEK_STEP_MS;
+                if (duration > 0) target = Math.min(duration, target);
+                mPlayer.seekTo(target);
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    @androidx.annotation.RequiresApi(api = Build.VERSION_CODES.O)
+    private PictureInPictureParams buildPictureInPictureParams() {
+        PictureInPictureParams.Builder builder = new PictureInPictureParams.Builder();
+        if (mPlayer != null && mPlayer.getVideoWidth() > 0 && mPlayer.getVideoHeight() > 0) {
+            int vw = mPlayer.getVideoWidth();
+            int vh = mPlayer.getVideoHeight();
+            double ratio = (double) vw / vh;
+            if (ratio >= 1.0 / 2.39 && ratio <= 2.39) {
+                builder.setAspectRatio(new Rational(vw, vh));
+            }
+        }
+        View targetView = (mSurfaceController != null && mSurfaceController.getView() != null)
+                ? mSurfaceController.getView() : mRootView;
+        if (targetView != null) {
+            Rect sourceRectHint = new Rect();
+            targetView.getGlobalVisibleRect(sourceRectHint);
+            if (!sourceRectHint.isEmpty()) {
+                builder.setSourceRectHint(sourceRectHint);
+            }
+        }
+
+        boolean isPlaying = mPlayer != null && mPlayer.isPlaying();
+        ArrayList<RemoteAction> actions = new ArrayList<>(3);
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+
+        Intent rewindIntent = new Intent(ACTION_PIP_CONTROL).setPackage(getPackageName())
+                .putExtra(EXTRA_PIP_CONTROL_TYPE, PIP_CONTROL_REWIND);
+        PendingIntent rewindPi = PendingIntent.getBroadcast(this, PIP_CONTROL_REWIND, rewindIntent, piFlags);
+        actions.add(new RemoteAction(
+                Icon.createWithResource(this, R.drawable.media_fast_rewind),
+                getString(R.string.pip_rewind),
+                getString(R.string.pip_rewind),
+                rewindPi));
+
+        Intent toggleIntent = new Intent(ACTION_PIP_CONTROL).setPackage(getPackageName())
+                .putExtra(EXTRA_PIP_CONTROL_TYPE, PIP_CONTROL_PLAY_PAUSE);
+        PendingIntent togglePi = PendingIntent.getBroadcast(this, PIP_CONTROL_PLAY_PAUSE, toggleIntent, piFlags);
+        int playPauseIcon = isPlaying ? R.drawable.new_pause_button : R.drawable.new_play_button;
+        String playPauseLabel = getString(isPlaying ? R.string.pip_pause : R.string.pip_play);
+        actions.add(new RemoteAction(
+                Icon.createWithResource(this, playPauseIcon),
+                playPauseLabel,
+                playPauseLabel,
+                togglePi));
+
+        Intent forwardIntent = new Intent(ACTION_PIP_CONTROL).setPackage(getPackageName())
+                .putExtra(EXTRA_PIP_CONTROL_TYPE, PIP_CONTROL_FORWARD);
+        PendingIntent forwardPi = PendingIntent.getBroadcast(this, PIP_CONTROL_FORWARD, forwardIntent, piFlags);
+        actions.add(new RemoteAction(
+                Icon.createWithResource(this, R.drawable.media_fast_forward),
+                getString(R.string.pip_forward),
+                getString(R.string.pip_forward),
+                forwardPi));
+
+        builder.setActions(actions);
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            boolean autoEnter = !TVUtils.isTV(this) && !mLaunchFloatingPlayer
+                    && !mIsInfoActivityDisplayed && !isFinishing() && isPlaying;
+            builder.setAutoEnterEnabled(autoEnter);
+            builder.setSeamlessResizeEnabled(true);
+        }
+        return builder.build();
+    }
+
+    private void updatePictureInPictureParams() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !canUseNativePiP()
+                || isFinishing() || isDestroyed()) return;
+        try {
+            setPictureInPictureParams(buildPictureInPictureParams());
+        } catch (IllegalStateException | IllegalArgumentException e) {
+            log.warn("updatePictureInPictureParams failed", e);
+        }
+    }
+
+    @SuppressWarnings("deprecation") // enterPictureInPictureMode(): API 26+ uses PictureInPictureParams
+    private void enterNativePictureInPicture() {
+        if (mPlayerController != null) {
+            mPlayerController.showTVMenu(false);
+            mPlayerController.hide();
+        }
+        stopDialog();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                enterPictureInPictureMode(buildPictureInPictureParams());
+            } catch (IllegalStateException | IllegalArgumentException e) {
+                log.warn("enterNativePictureInPicture failed", e);
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            enterPictureInPictureMode();
+        }
     }
 
     @Override
@@ -1232,6 +1414,7 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
         }
 
         mWasInPictureInPicture = false;
+        updatePictureInPictureParams();
     }
 
     @SuppressWarnings("deprecation") // requestVisibleBehind: deprecated API 26, no replacement for Android TV
@@ -1262,8 +1445,11 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
                 removeNetworkListener();
             }
         } else {
-            TorrentObserverService.paused(this);
-            removeNetworkListener();
+            boolean inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode();
+            if (!inPip) {
+                TorrentObserverService.paused(this);
+                removeNetworkListener();
+            }
         }
         mPaused = true;
 
@@ -1503,6 +1689,15 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
         if (!isInPictureInPictureMode&&!isInMultiWindowMode) {
             width = displayWidth;
             height = displayHeight;
+        } else if (isInPictureInPictureMode) {
+            View decor = getWindow() != null ? getWindow().getDecorView() : null;
+            if (decor != null && decor.getWidth() > 0 && decor.getHeight() > 0) {
+                width = decor.getWidth();
+                height = decor.getHeight();
+            } else {
+                width = layoutWidth;
+                height = layoutHeight;
+            }
         } else {
             width = layoutWidth;
             height = layoutHeight;
@@ -1512,8 +1707,13 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
         if (log.isDebugEnabled()) log.debug("CONFIG updateSizes: trueFullscreen size WxH={}x{}", width, height);
         if(!isChromeOS(mContext)) { //keeping things as it was on other devices
             ViewGroup.LayoutParams lp = mRootView.getLayoutParams();
-            lp.width = width;
-            lp.height = height;
+            if (isInPictureInPictureMode) {
+                lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+            } else {
+                lp.width = width;
+                lp.height = height;
+            }
             mRootView.setLayoutParams(lp);
         }
         mScreenHeight = height;
@@ -2630,28 +2830,7 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
                         return;
                     }
                     if(v == vPicInPic){
-                        mPlayerController.showTVMenu(false);
-                        if (Build.VERSION.SDK_INT>=26) {
-                            PictureInPictureParams.Builder builder = new PictureInPictureParams.Builder();
-                            if (mPlayer != null && mPlayer.getVideoWidth() > 0 && mPlayer.getVideoHeight() > 0) {
-                                int vw = mPlayer.getVideoWidth();
-                                int vh = mPlayer.getVideoHeight();
-                                double ratio = (double) vw / vh;
-                                if (ratio >= 1.0 / 2.39 && ratio <= 2.39) {
-                                    builder.setAspectRatio(new Rational(vw, vh));
-                                }
-                            }
-                            View targetView = (mSurfaceController != null && mSurfaceController.getView() != null)
-                                    ? mSurfaceController.getView() : mRootView;
-                            if (targetView != null) {
-                                Rect sourceRectHint = new Rect();
-                                targetView.getGlobalVisibleRect(sourceRectHint);
-                                builder.setSourceRectHint(sourceRectHint);
-                            }
-                            enterPictureInPictureMode(builder.build());
-                        } else if (Build.VERSION.SDK_INT>=24) {
-                            enterPictureInPictureMode();
-                        }
+                        enterNativePictureInPicture();
                         return;
                     }
                     if (v instanceof TVMenuItem) {
@@ -2925,6 +3104,9 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
                 }
                 mBrightnessMenuItem.setVisible(brightnessMode == 0);
             }*/
+            if (canUseNativePiP()) {
+                menu.add(MENU_OTHER_GROUP, MENU_PIP_MODE, Menu.NONE, R.string.picture_in_picture);
+            }
             menu.add(MENU_OTHER_GROUP, MENU_WINDOW_MODE, Menu.NONE, R.string.player_window_mode);
             // Always add a link to the general application preferences
             menu.add(MENU_OTHER_GROUP, MENU_PREFERENCES, Menu.NONE, R.string.preferences)
@@ -2965,6 +3147,9 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
         switch (item.getItemId()) {
             case MENU_LOCK_ID:
                 mPlayerController.lock();
+                return true;
+            case MENU_PIP_MODE:
+                enterNativePictureInPicture();
                 return true;
             case MENU_WINDOW_MODE:
                 mLaunchFloatingPlayer = true;
@@ -4705,9 +4890,11 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
                         .remove(PlayerService.PREFERENCE_USER_PAUSED_URI)
                         .apply();
             }
+            updatePictureInPictureParams();
         }
         public void onFirstPlay() {
             mPlayerController.hide();
+            updatePictureInPictureParams();
         }
         public void onIntroDbReady() {
             refreshPlayModeIntroSummary();
@@ -4745,6 +4932,7 @@ public class PlayerActivity extends AppCompatActivity implements PlayerControlle
                                 mUri != null ? mUri.toString() : null)
                         .apply();
             }
+            updatePictureInPictureParams();
         }
 
         public void onOSDUpdate() {
